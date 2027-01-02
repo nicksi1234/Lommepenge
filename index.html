@@ -85,10 +85,20 @@
             <p class="text-slate-500 text-sm sm:text-base mt-1 font-medium">
                 Vælg dag, vink dine opgaver af, og se dine lommepenge vokse!
             </p>
-            <!-- Diskret live-statusindikator til realtids-synkronisering -->
-            <div id="sync-status" class="inline-flex items-center gap-2 mt-2.5 px-3.5 py-1.5 rounded-full bg-white/85 backdrop-blur-sm border border-slate-200/80 shadow-sm text-xs font-semibold text-slate-600">
-                <span id="sync-dot" class="w-2.5 h-2.5 rounded-full bg-amber-400 animate-pulse"></span>
-                <span id="sync-text">Forbinder til familiekonto...</span>
+            <!-- Diskret live-statusindikator + dato + forældrelås -->
+            <div class="flex flex-wrap items-center justify-center gap-2 mt-2.5">
+                <div id="sync-status" class="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-white/85 backdrop-blur-sm border border-slate-200/80 shadow-sm text-xs font-semibold text-slate-600">
+                    <span id="sync-dot" class="w-2.5 h-2.5 rounded-full bg-amber-400 animate-pulse"></span>
+                    <span id="sync-text">Forbinder til familiekonto...</span>
+                </div>
+                <div id="today-pill" class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-white/85 backdrop-blur-sm border border-slate-200/80 shadow-sm text-xs font-semibold text-slate-600">
+                    <span>📅</span>
+                    <span id="today-label">Indlæser dato...</span>
+                </div>
+                <button type="button" onclick="handleParentLockButton()" id="parent-lock-pill" class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-white/90 hover:bg-white border border-slate-200/80 shadow-sm text-xs font-bold text-slate-700 active:scale-95 transition">
+                    <span id="parent-lock-icon">🔒</span>
+                    <span id="parent-lock-text">Forældrelås</span>
+                </button>
             </div>
         </header>
 
@@ -117,6 +127,28 @@
         </div>
     </div>
 
+    <!-- PIN-modal til børnesikring / forældretilstand -->
+    <div id="pin-modal" class="fixed inset-0 bg-slate-900/55 backdrop-blur-sm z-50 hidden items-center justify-center p-4">
+        <div class="bg-white rounded-3xl shadow-2xl max-w-sm w-full p-6 sm:p-7 text-center animate-pop border border-slate-100">
+            <div class="text-5xl mb-2">🔐</div>
+            <h2 id="pin-modal-title" class="text-2xl font-bold text-slate-800 mb-1">Forældre-PIN</h2>
+            <p id="pin-modal-subtitle" class="text-sm text-slate-500 mb-4">Indtast PIN-kode (standard: 1234)</p>
+            <form onsubmit="submitPinModal(event)" class="space-y-4">
+                <input id="pin-modal-input" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="8" placeholder="••••"
+                       class="w-full text-center text-2xl tracking-[0.4em] font-bold bg-slate-50 border-2 border-slate-300 rounded-2xl py-3 focus:outline-none focus:ring-2 focus:ring-sky-400">
+                <p id="pin-modal-error" class="text-xs font-bold text-rose-600 hidden">Forkert PIN-kode. Prøv igen.</p>
+                <div class="flex gap-3">
+                    <button type="button" onclick="closePinModal()" class="flex-1 py-3 px-4 rounded-2xl font-bold text-slate-600 bg-slate-100 hover:bg-slate-200 transition">
+                        Annuller
+                    </button>
+                    <button type="submit" class="flex-1 py-3 px-4 rounded-2xl font-bold text-white bg-slate-800 hover:bg-slate-700 transition">
+                        Lås op
+                    </button>
+                </div>
+            </form>
+        </div>
+    </div>
+
     <!-- Lille toast-besked nederst når man gemmer ændringer -->
     <div id="toast" class="fixed bottom-6 left-1/2 -translate-x-1/2 bg-slate-800 text-white px-5 py-3 rounded-2xl shadow-xl font-semibold text-sm z-50 hidden items-center gap-2">
         <span>✅</span>
@@ -134,6 +166,7 @@
          */
         const FAMILY_CODE_COOKIE = 'lommepenge_family_code';
         const DEFAULT_FAMILY_CODE = 'ALFRED-LUNA-2027';
+        const DEFAULT_PIN = '1234';
         const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
 
         const WEEKS = [1, 2, 3, 4];
@@ -243,7 +276,49 @@
         };
 
         /**
-         * STARTDATA (Alfred & Luna) + centralTasks
+         * DATO-HJÆLPERE (lokal tid i Danmark)
+         */
+        function getDanishDateParts() {
+            const now = new Date();
+            const parts = new Intl.DateTimeFormat('en-CA', {
+                timeZone: 'Europe/Copenhagen',
+                year: 'numeric',
+                month: '2-digit',
+                day: '2-digit'
+            }).formatToParts(now);
+            const year = Number(parts.find(p => p.type === 'year').value);
+            const month = Number(parts.find(p => p.type === 'month').value);
+            const day = Number(parts.find(p => p.type === 'day').value);
+            const utcDate = new Date(Date.UTC(year, month - 1, day));
+            const weekday = utcDate.getUTCDay(); // 0 = søn, 1 = man, ..., 6 = lør
+            const dayMap = ['son', 'man', 'tir', 'ons', 'tor', 'fre', 'lor'];
+            const week = Math.min(4, Math.max(1, Math.ceil(day / 7)));
+            const formatted = new Intl.DateTimeFormat('da-DK', {
+                timeZone: 'Europe/Copenhagen',
+                weekday: 'short',
+                day: 'numeric',
+                month: 'short'
+            }).format(now);
+            return {
+                year,
+                month,
+                day,
+                week,
+                dayId: dayMap[weekday],
+                formatted
+            };
+        }
+
+        function getTodayId() {
+            return getDanishDateParts().dayId;
+        }
+
+        function getTodayWeek() {
+            return getDanishDateParts().week;
+        }
+
+        /**
+         * STARTDATA (Alfred & Luna) + centralTasks + sikkerhedsindstillinger
          */
         function getDefaultData() {
             const defaultChildren = [
@@ -283,14 +358,15 @@
             return ensureCentralTasks({
                 children: defaultChildren,
                 centralTasks: [],
-                completion: {}
+                completion: {},
+                security: {
+                    pin: DEFAULT_PIN,
+                    lockCheckmarks: false,
+                    lockUncheck: true
+                }
             });
         }
 
-        /**
-         * Sørger for at eksisterende børne-opgaver også findes i centralTasks
-         * så man ikke mister noget ved opgradering.
-         */
         function ensureCentralTasks(rawData) {
             const safeChildren = Array.isArray(rawData.children) ? rawData.children : [];
             const central = Array.isArray(rawData.centralTasks) ? [...rawData.centralTasks] : [];
@@ -322,14 +398,20 @@
                 });
             });
 
+            const sec = rawData.security || {};
             return {
                 children: safeChildren,
                 centralTasks: central,
-                completion: rawData.completion || {}
+                completion: rawData.completion || {},
+                security: {
+                    pin: String(sec.pin || DEFAULT_PIN).replace(/\D/g, '') || DEFAULT_PIN,
+                    lockCheckmarks: !!sec.lockCheckmarks,
+                    lockUncheck: sec.lockUncheck !== undefined ? !!sec.lockUncheck : true
+                }
             };
         }
 
-        // Hent og gem familiekode via URL-hash eller cookie (ingen localStorage)
+        // Hent og gem familiekode via URL-param eller cookie
         function sanitizeFamilyCode(raw) {
             return String(raw || '')
                 .trim()
@@ -378,9 +460,30 @@
             label.textContent = text;
         }
 
+        function updateHeaderPills() {
+            const dateParts = getDanishDateParts();
+            const todayLabel = document.getElementById('today-label');
+            if (todayLabel) {
+                todayLabel.textContent = `${dateParts.formatted} · Uge ${dateParts.week}`;
+            }
+            const lockIcon = document.getElementById('parent-lock-icon');
+            const lockText = document.getElementById('parent-lock-text');
+            const lockPill = document.getElementById('parent-lock-pill');
+            if (lockIcon && lockText && lockPill) {
+                if (parentUnlocked) {
+                    lockIcon.textContent = '🔓';
+                    lockText.textContent = 'Forældre låst op';
+                    lockPill.className = 'inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-amber-100 hover:bg-amber-200 border border-amber-300 shadow-sm text-xs font-bold text-amber-900 active:scale-95 transition';
+                } else {
+                    lockIcon.textContent = '🔒';
+                    lockText.textContent = 'Forældrelås';
+                    lockPill.className = 'inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-white/90 hover:bg-white border border-slate-200/80 shadow-sm text-xs font-bold text-slate-700 active:scale-95 transition';
+                }
+            }
+        }
+
         async function initFirebase() {
             try {
-                // Your web app's Firebase configuration
                 const firebaseConfig = {
                     apiKey: "AIzaSyBGu3pOB2iXX9-NyZtEZ7coJtSKKDANCd0",
                     authDomain: "lommepenge-39391.firebaseapp.com",
@@ -391,12 +494,10 @@
                     appId: "1:802950170419:web:29a0e441eb16c7b8062046"
                 };
 
-                // Initialize Firebase
                 const app = initializeApp(firebaseConfig);
                 auth = getAuth(app);
                 db = getFirestore(app);
 
-                // Log ind FØR der laves Firestore-kald
                 if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
                     const cred = await signInWithCustomToken(auth, __initial_auth_token);
                     currentUser = cred.user;
@@ -433,6 +534,7 @@
                         const remote = snapshot.data();
                         if (remote && Array.isArray(remote.children)) {
                             const needsMigration = !Array.isArray(remote.centralTasks) ||
+                                !remote.security ||
                                 remote.children.some(c => Array.isArray(c.tasks) && c.tasks.some(t => !t.centralId));
                             data = ensureCentralTasks(remote);
                             if (needsMigration) {
@@ -448,6 +550,7 @@
                                 children: data.children,
                                 centralTasks: data.centralTasks,
                                 completion: data.completion,
+                                security: data.security,
                                 updatedAt: Date.now()
                             });
                             updateSyncStatus('ok', `Synkroniseret · ${code}`);
@@ -477,6 +580,7 @@
                     children: data.children,
                     centralTasks: data.centralTasks || [],
                     completion: data.completion || {},
+                    security: data.security || { pin: DEFAULT_PIN, lockCheckmarks: false, lockUncheck: true },
                     updatedAt: Date.now()
                 });
                 updateSyncStatus('ok', `Synkroniseret · ${familyCode}`);
@@ -505,21 +609,100 @@
             return `${formatted} kr.`;
         }
 
-        function getTodayId() {
-            const map = ['son', 'man', 'tir', 'ons', 'tor', 'fre', 'lor'];
-            return map[new Date().getDay()] || 'man';
-        }
-
         /**
          * APP STATE
          */
         let data = getDefaultData();
         let activeTab = data.children.length > 0 ? data.children[0].id : 'settings';
-        let activeWeek = 1;
+        let activeWeek = getTodayWeek();
         let activeDay = getTodayId();
         let settingsChildId = data.children.length > 0 ? data.children[0].id : null;
+        let parentUnlocked = false;
+        let pendingPinCallback = null;
         let modalConfirmAction = null;
         let toastTimer = null;
+
+        /**
+         * FORÆLDRELÅS / PIN-HJÆLPERE
+         */
+        function requireParentPin(onSuccess, subtitle = 'Indtast PIN-kode for at fortsætte') {
+            if (parentUnlocked) {
+                onSuccess();
+                return;
+            }
+            pendingPinCallback = onSuccess;
+            document.getElementById('pin-modal-title').textContent = 'Forældre-PIN';
+            document.getElementById('pin-modal-subtitle').textContent = subtitle;
+            const input = document.getElementById('pin-modal-input');
+            input.value = '';
+            document.getElementById('pin-modal-error').classList.add('hidden');
+            const modal = document.getElementById('pin-modal');
+            modal.classList.remove('hidden');
+            modal.classList.add('flex');
+            setTimeout(() => input.focus(), 50);
+        }
+
+        function closePinModal() {
+            const modal = document.getElementById('pin-modal');
+            modal.classList.add('hidden');
+            modal.classList.remove('flex');
+            pendingPinCallback = null;
+        }
+
+        function submitPinModal(event) {
+            event.preventDefault();
+            const input = document.getElementById('pin-modal-input');
+            const entered = String(input.value || '').trim();
+            const expected = String((data.security && data.security.pin) || DEFAULT_PIN);
+            if (entered === expected) {
+                parentUnlocked = true;
+                const cb = pendingPinCallback;
+                closePinModal();
+                updateHeaderPills();
+                showToast('Forældretilstand låst op');
+                if (cb) cb();
+            } else {
+                document.getElementById('pin-modal-error').classList.remove('hidden');
+                input.select();
+            }
+        }
+
+        function handleParentLockButton() {
+            if (parentUnlocked) {
+                parentUnlocked = false;
+                if (activeTab === 'settings') {
+                    activeTab = data.children.length > 0 ? data.children[0].id : 'summary';
+                }
+                updateHeaderPills();
+                showToast('Forældrelås aktiveret');
+                render();
+            } else {
+                requireParentPin(() => render(), 'Lås op for at redigere opgaver, børn og indstillinger');
+            }
+        }
+
+        function updateSecuritySettings(field, value) {
+            requireParentPin(() => {
+                if (!data.security) data.security = { pin: DEFAULT_PIN, lockCheckmarks: false, lockUncheck: true };
+                if (field === 'pin') {
+                    const digits = String(value || '').replace(/\D/g, '').slice(0, 8);
+                    if (digits.length < 4) {
+                        showToast('PIN skal være mindst 4 cifre');
+                        return;
+                    }
+                    data.security.pin = digits;
+                    showToast('PIN-kode opdateret');
+                } else if (field === 'lockCheckmarks') {
+                    data.security.lockCheckmarks = !!value;
+                    showToast('Lås for afkrydsning opdateret');
+                } else if (field === 'lockUncheck') {
+                    data.security.lockUncheck = !!value;
+                    showToast('Lås for fjernelse af flueben opdateret');
+                }
+                saveData();
+                render();
+            });
+        }
 
         /**
          * HJÆLPERE TIL BEREGNINGER
@@ -610,7 +793,21 @@
          * NAVIGATION & OPGAVE-INTERAKTION
          */
         function switchTab(tab) {
+            if (tab === 'settings' && !parentUnlocked) {
+                requireParentPin(() => {
+                    activeTab = 'settings';
+                    render();
+                }, 'Indtast forældre-PIN for at åbne Rediger');
+                return;
+            }
             activeTab = tab;
+            render();
+        }
+
+        function goToToday() {
+            const today = getDanishDateParts();
+            activeWeek = today.week;
+            activeDay = today.dayId;
             render();
         }
 
@@ -625,11 +822,25 @@
         }
 
         function toggleTask(childId, taskId, event) {
+            const currentlyDone = isTaskDone(childId, activeWeek, activeDay, taskId);
+            const sec = data.security || {};
+            const needsPin = currentlyDone ? sec.lockUncheck !== false : !!sec.lockCheckmarks;
+
+            if (needsPin && !parentUnlocked) {
+                requireParentPin(
+                    () => toggleTask(childId, taskId, event),
+                    currentlyDone
+                        ? 'Kun forældre kan fjerne en klaret opgave'
+                        : 'Indtast forældre-PIN for at vinke opgaver af'
+                );
+                return;
+            }
+
             if (!data.completion[childId]) data.completion[childId] = {};
             if (!data.completion[childId][activeWeek]) data.completion[childId][activeWeek] = {};
             if (!data.completion[childId][activeWeek][activeDay]) data.completion[childId][activeWeek][activeDay] = {};
 
-            const nowDone = !data.completion[childId][activeWeek][activeDay][taskId];
+            const nowDone = !currentlyDone;
             data.completion[childId][activeWeek][activeDay][taskId] = nowDone;
             saveData();
 
@@ -648,78 +859,84 @@
          */
         function addChild(event) {
             event.preventDefault();
-            const nameInput = document.getElementById('new-child-name');
-            const ageInput = document.getElementById('new-child-age');
-            const themeSelect = document.getElementById('new-child-theme');
+            requireParentPin(() => {
+                const nameInput = document.getElementById('new-child-name');
+                const ageInput = document.getElementById('new-child-age');
+                const themeSelect = document.getElementById('new-child-theme');
 
-            const name = nameInput.value.trim();
-            const age = parseInt(ageInput.value, 10);
-            const theme = themeSelect.value;
+                const name = nameInput.value.trim();
+                const age = parseInt(ageInput.value, 10);
+                const theme = themeSelect.value;
 
-            if (!name) {
-                showToast('Skriv et navn til barnet');
-                return;
-            }
+                if (!name) {
+                    showToast('Skriv et navn til barnet');
+                    return;
+                }
 
-            const newChild = {
-                id: generateId('child'),
-                name,
-                age: isNaN(age) || age < 0 ? 5 : age,
-                theme: THEMES[theme] ? theme : 'blue',
-                emoji: theme === 'purple' ? '🦄' : theme === 'pink' ? '🌸' : theme === 'orange' ? '🦁' : theme === 'green' ? '🦕' : '🚀',
-                tasks: []
-            };
+                const newChild = {
+                    id: generateId('child'),
+                    name,
+                    age: isNaN(age) || age < 0 ? 5 : age,
+                    theme: THEMES[theme] ? theme : 'blue',
+                    emoji: theme === 'purple' ? '🦄' : theme === 'pink' ? '🌸' : theme === 'orange' ? '🦁' : theme === 'green' ? '🦕' : '🚀',
+                    tasks: []
+                };
 
-            data.children.push(newChild);
-            settingsChildId = newChild.id;
-            saveData();
-            showToast(`${name} blev tilføjet!`);
-            render();
+                data.children.push(newChild);
+                settingsChildId = newChild.id;
+                saveData();
+                showToast(`${name} blev tilføjet!`);
+                render();
+            });
         }
 
         function updateChild(childId, field, value) {
-            const child = getChildById(childId);
-            if (!child) return;
+            requireParentPin(() => {
+                const child = getChildById(childId);
+                if (!child) return;
 
-            if (field === 'name') {
-                const trimmed = value.trim();
-                if (!trimmed) return;
-                child.name = trimmed;
-            } else if (field === 'age') {
-                const parsed = parseInt(value, 10);
-                child.age = isNaN(parsed) || parsed < 0 ? 0 : parsed;
-            } else if (field === 'theme' && THEMES[value]) {
-                child.theme = value;
-            }
+                if (field === 'name') {
+                    const trimmed = value.trim();
+                    if (!trimmed) return;
+                    child.name = trimmed;
+                } else if (field === 'age') {
+                    const parsed = parseInt(value, 10);
+                    child.age = isNaN(parsed) || parsed < 0 ? 0 : parsed;
+                } else if (field === 'theme' && THEMES[value]) {
+                    child.theme = value;
+                }
 
-            saveData();
-            renderNav();
-            showToast('Barn opdateret');
+                saveData();
+                renderNav();
+                showToast('Barn opdateret');
+            });
         }
 
         function requestDeleteChild(childId) {
-            const child = getChildById(childId);
-            if (!child) return;
+            requireParentPin(() => {
+                const child = getChildById(childId);
+                if (!child) return;
 
-            openModal({
-                emoji: '🗑️',
-                title: `Fjern ${child.name}?`,
-                bodyHtml: `Er du sikker på, at du vil fjerne <strong>${escapeHtml(child.name)} (${child.age} år)</strong> og alle barnets opgaver og afkrydsninger?`,
-                confirmText: 'Ja, fjern barn',
-                confirmClass: 'bg-rose-500 hover:bg-rose-600 shadow-rose-500/30',
-                onConfirm: () => {
-                    data.children = data.children.filter(c => c.id !== childId);
-                    delete data.completion[childId];
-                    if (activeTab === childId) {
-                        activeTab = data.children.length > 0 ? data.children[0].id : 'settings';
+                openModal({
+                    emoji: '🗑️',
+                    title: `Fjern ${child.name}?`,
+                    bodyHtml: `Er du sikker på, at du vil fjerne <strong>${escapeHtml(child.name)} (${child.age} år)</strong> og alle barnets opgaver og afkrydsninger?`,
+                    confirmText: 'Ja, fjern barn',
+                    confirmClass: 'bg-rose-500 hover:bg-rose-600 shadow-rose-500/30',
+                    onConfirm: () => {
+                        data.children = data.children.filter(c => c.id !== childId);
+                        delete data.completion[childId];
+                        if (activeTab === childId) {
+                            activeTab = data.children.length > 0 ? data.children[0].id : 'settings';
+                        }
+                        if (settingsChildId === childId) {
+                            settingsChildId = data.children.length > 0 ? data.children[0].id : null;
+                        }
+                        saveData();
+                        showToast(`${child.name} blev fjernet`);
+                        render();
                     }
-                    if (settingsChildId === childId) {
-                        settingsChildId = data.children.length > 0 ? data.children[0].id : null;
-                    }
-                    saveData();
-                    showToast(`${child.name} blev fjernet`);
-                    render();
-                }
+                });
             });
         }
 
@@ -728,121 +945,127 @@
          */
         function addCentralTask(event) {
             event.preventDefault();
-            const titleInput = document.getElementById('new-central-title');
-            const amountInput = document.getElementById('new-central-amount');
-            const iconInput = document.getElementById('new-central-icon');
+            requireParentPin(() => {
+                const titleInput = document.getElementById('new-central-title');
+                const amountInput = document.getElementById('new-central-amount');
+                const iconInput = document.getElementById('new-central-icon');
 
-            const title = titleInput.value.trim();
-            const amount = parseFloat(String(amountInput.value).replace(',', '.'));
-            const icon = iconInput.value.trim() || '⭐';
+                const title = titleInput.value.trim();
+                const amount = parseFloat(String(amountInput.value).replace(',', '.'));
+                const icon = iconInput.value.trim() || '⭐';
 
-            if (!title) {
-                showToast('Skriv en opgavetekst');
-                return;
-            }
-
-            if (!Array.isArray(data.centralTasks)) data.centralTasks = [];
-            const centralTask = {
-                id: generateId('central'),
-                title,
-                amount: isNaN(amount) || amount < 0 ? 0 : amount,
-                icon
-            };
-            data.centralTasks.push(centralTask);
-
-            // Tildel automatisk til de børn der er markeret i oprettelsesformularen
-            let assignedCount = 0;
-            data.children.forEach(child => {
-                const cb = document.getElementById(`assign-new-${child.id}`);
-                if (cb && cb.checked) {
-                    child.tasks.push({
-                        id: `${child.id}_${centralTask.id}`,
-                        centralId: centralTask.id,
-                        title: centralTask.title,
-                        amount: centralTask.amount,
-                        icon: centralTask.icon
-                    });
-                    assignedCount++;
+                if (!title) {
+                    showToast('Skriv en opgavetekst');
+                    return;
                 }
-            });
 
-            saveData();
-            showToast(assignedCount > 0 ? `Opgave oprettet og tildelt ${assignedCount} barn/børn!` : 'Central opgave oprettet!');
-            render();
+                if (!Array.isArray(data.centralTasks)) data.centralTasks = [];
+                const centralTask = {
+                    id: generateId('central'),
+                    title,
+                    amount: isNaN(amount) || amount < 0 ? 0 : amount,
+                    icon
+                };
+                data.centralTasks.push(centralTask);
+
+                let assignedCount = 0;
+                data.children.forEach(child => {
+                    const cb = document.getElementById(`assign-new-${child.id}`);
+                    if (cb && cb.checked) {
+                        child.tasks.push({
+                            id: `${child.id}_${centralTask.id}`,
+                            centralId: centralTask.id,
+                            title: centralTask.title,
+                            amount: centralTask.amount,
+                            icon: centralTask.icon
+                        });
+                        assignedCount++;
+                    }
+                });
+
+                saveData();
+                showToast(assignedCount > 0 ? `Opgave oprettet og tildelt ${assignedCount} barn/børn!` : 'Central opgave oprettet!');
+                render();
+            });
         }
 
         function updateCentralTask(centralId, field, value) {
-            const ct = (data.centralTasks || []).find(t => t.id === centralId);
-            if (!ct) return;
+            requireParentPin(() => {
+                const ct = (data.centralTasks || []).find(t => t.id === centralId);
+                if (!ct) return;
 
-            if (field === 'title') {
-                const trimmed = value.trim();
-                if (!trimmed) return;
-                ct.title = trimmed;
-            } else if (field === 'amount') {
-                const parsed = parseFloat(String(value).replace(',', '.'));
-                ct.amount = isNaN(parsed) || parsed < 0 ? 0 : parsed;
-            } else if (field === 'icon') {
-                ct.icon = value.trim() || '⭐';
-            }
+                if (field === 'title') {
+                    const trimmed = value.trim();
+                    if (!trimmed) return;
+                    ct.title = trimmed;
+                } else if (field === 'amount') {
+                    const parsed = parseFloat(String(value).replace(',', '.'));
+                    ct.amount = isNaN(parsed) || parsed < 0 ? 0 : parsed;
+                } else if (field === 'icon') {
+                    ct.icon = value.trim() || '⭐';
+                }
 
-            // Opdater også opgaven hos alle børn der har den tilknyttet
-            data.children.forEach(child => {
-                child.tasks.forEach(t => {
-                    if (t.centralId === centralId) {
-                        t[field] = ct[field];
-                    }
+                data.children.forEach(child => {
+                    child.tasks.forEach(t => {
+                        if (t.centralId === centralId) {
+                            t[field] = ct[field];
+                        }
+                    });
                 });
-            });
 
-            saveData();
-            showToast('Central opgave opdateret');
-            render();
+                saveData();
+                showToast('Central opgave opdateret');
+                render();
+            });
         }
 
         function toggleCentralTaskForChild(centralId, childId) {
-            const ct = (data.centralTasks || []).find(t => t.id === centralId);
-            const child = getChildById(childId);
-            if (!ct || !child) return;
+            requireParentPin(() => {
+                const ct = (data.centralTasks || []).find(t => t.id === centralId);
+                const child = getChildById(childId);
+                if (!ct || !child) return;
 
-            const existingIndex = child.tasks.findIndex(t => t.centralId === centralId);
-            if (existingIndex >= 0) {
-                child.tasks.splice(existingIndex, 1);
-                showToast(`Fjernet fra ${child.name}`);
-            } else {
-                child.tasks.push({
-                    id: `${child.id}_${ct.id}`,
-                    centralId: ct.id,
-                    title: ct.title,
-                    amount: ct.amount,
-                    icon: ct.icon
-                });
-                showToast(`Tilføjet til ${child.name}!`);
-            }
+                const existingIndex = child.tasks.findIndex(t => t.centralId === centralId);
+                if (existingIndex >= 0) {
+                    child.tasks.splice(existingIndex, 1);
+                    showToast(`Fjernet fra ${child.name}`);
+                } else {
+                    child.tasks.push({
+                        id: `${child.id}_${ct.id}`,
+                        centralId: ct.id,
+                        title: ct.title,
+                        amount: ct.amount,
+                        icon: ct.icon
+                    });
+                    showToast(`Tilføjet til ${child.name}!`);
+                }
 
-            saveData();
-            render();
+                saveData();
+                render();
+            });
         }
 
         function deleteCentralTask(centralId) {
-            const ct = (data.centralTasks || []).find(t => t.id === centralId);
-            if (!ct) return;
+            requireParentPin(() => {
+                const ct = (data.centralTasks || []).find(t => t.id === centralId);
+                if (!ct) return;
 
-            openModal({
-                emoji: '🗑️',
-                title: `Slet "${ct.title}"?`,
-                bodyHtml: `Er du sikker på, at du vil slette <strong>${escapeHtml(ct.icon)} ${escapeHtml(ct.title)}</strong> fra opgavebiblioteket og fra alle børn, der har den?`,
-                confirmText: 'Ja, slet overalt',
-                confirmClass: 'bg-rose-500 hover:bg-rose-600 shadow-rose-500/30',
-                onConfirm: () => {
-                    data.centralTasks = (data.centralTasks || []).filter(t => t.id !== centralId);
-                    data.children.forEach(child => {
-                        child.tasks = child.tasks.filter(t => t.centralId !== centralId);
-                    });
-                    saveData();
-                    showToast('Central opgave slettet');
-                    render();
-                }
+                openModal({
+                    emoji: '🗑️',
+                    title: `Slet "${ct.title}"?`,
+                    bodyHtml: `Er du sikker på, at du vil slette <strong>${escapeHtml(ct.icon)} ${escapeHtml(ct.title)}</strong> fra opgavebiblioteket og fra alle børn, der har den?`,
+                    confirmText: 'Ja, slet overalt',
+                    confirmClass: 'bg-rose-500 hover:bg-rose-600 shadow-rose-500/30',
+                    onConfirm: () => {
+                        data.centralTasks = (data.centralTasks || []).filter(t => t.id !== centralId);
+                        data.children.forEach(child => {
+                            child.tasks = child.tasks.filter(t => t.centralId !== centralId);
+                        });
+                        saveData();
+                        showToast('Central opgave slettet');
+                        render();
+                    }
+                });
             });
         }
 
@@ -856,109 +1079,116 @@
 
         function addTask(event) {
             event.preventDefault();
-            const child = getChildById(settingsChildId);
-            if (!child) return;
+            requireParentPin(() => {
+                const child = getChildById(settingsChildId);
+                if (!child) return;
 
-            const titleInput = document.getElementById('new-task-title');
-            const amountInput = document.getElementById('new-task-amount');
-            const iconInput = document.getElementById('new-task-icon');
+                const titleInput = document.getElementById('new-task-title');
+                const amountInput = document.getElementById('new-task-amount');
+                const iconInput = document.getElementById('new-task-icon');
 
-            const title = titleInput.value.trim();
-            const amount = parseFloat(String(amountInput.value).replace(',', '.'));
-            const icon = iconInput.value.trim() || '⭐';
+                const title = titleInput.value.trim();
+                const amount = parseFloat(String(amountInput.value).replace(',', '.'));
+                const icon = iconInput.value.trim() || '⭐';
 
-            if (!title) {
-                showToast('Skriv en opgavetekst');
-                return;
-            }
+                if (!title) {
+                    showToast('Skriv en opgavetekst');
+                    return;
+                }
 
-            if (!Array.isArray(data.centralTasks)) data.centralTasks = [];
-            const centralTask = {
-                id: generateId('central'),
-                title,
-                amount: isNaN(amount) || amount < 0 ? 0 : amount,
-                icon
-            };
-            data.centralTasks.push(centralTask);
+                if (!Array.isArray(data.centralTasks)) data.centralTasks = [];
+                const centralTask = {
+                    id: generateId('central'),
+                    title,
+                    amount: isNaN(amount) || amount < 0 ? 0 : amount,
+                    icon
+                };
+                data.centralTasks.push(centralTask);
 
-            child.tasks.push({
-                id: `${child.id}_${centralTask.id}`,
-                centralId: centralTask.id,
-                title: centralTask.title,
-                amount: centralTask.amount,
-                icon: centralTask.icon
+                child.tasks.push({
+                    id: `${child.id}_${centralTask.id}`,
+                    centralId: centralTask.id,
+                    title: centralTask.title,
+                    amount: centralTask.amount,
+                    icon: centralTask.icon
+                });
+
+                saveData();
+                showToast('Ny opgave tilføjet!');
+                render();
             });
-
-            saveData();
-            showToast('Ny opgave tilføjet!');
-            render();
         }
 
         function updateTask(childId, taskId, field, value) {
-            const child = getChildById(childId);
-            if (!child) return;
-            const task = child.tasks.find(t => t.id === taskId);
-            if (!task) return;
+            requireParentPin(() => {
+                const child = getChildById(childId);
+                if (!child) return;
+                const task = child.tasks.find(t => t.id === taskId);
+                if (!task) return;
 
-            if (field === 'title') {
-                const trimmed = value.trim();
-                if (!trimmed) return;
-                task.title = trimmed;
-            } else if (field === 'amount') {
-                const parsed = parseFloat(String(value).replace(',', '.'));
-                task.amount = isNaN(parsed) || parsed < 0 ? 0 : parsed;
-            } else if (field === 'icon') {
-                task.icon = value.trim() || '⭐';
-            }
+                if (field === 'title') {
+                    const trimmed = value.trim();
+                    if (!trimmed) return;
+                    task.title = trimmed;
+                } else if (field === 'amount') {
+                    const parsed = parseFloat(String(value).replace(',', '.'));
+                    task.amount = isNaN(parsed) || parsed < 0 ? 0 : parsed;
+                } else if (field === 'icon') {
+                    task.icon = value.trim() || '⭐';
+                }
 
-            saveData();
-            showToast('Opgave opdateret');
+                saveData();
+                showToast('Opgave opdateret');
+            });
         }
 
         function deleteTask(childId, taskId) {
-            const child = getChildById(childId);
-            if (!child) return;
-            child.tasks = child.tasks.filter(t => t.id !== taskId);
-            saveData();
-            showToast('Opgave fjernet fra barnet');
-            render();
+            requireParentPin(() => {
+                const child = getChildById(childId);
+                if (!child) return;
+                child.tasks = child.tasks.filter(t => t.id !== taskId);
+                saveData();
+                showToast('Opgave fjernet fra barnet');
+                render();
+            });
         }
 
         /**
          * NULSTIL MÅNED (Udbetal & start ny måned)
          */
         function requestResetMonth() {
-            const rows = data.children.map(c => {
-                const t = getTheme(c.theme);
-                return `
-                    <div class="px-3">
-                        <div class="text-xs font-semibold text-slate-500 uppercase tracking-wide">${escapeHtml(c.name)}</div>
-                        <div class="text-xl font-bold ${t.textAccent}">${formatKr(getMonthEarned(c))}</div>
-                    </div>
-                `;
-            }).join('');
+            requireParentPin(() => {
+                const rows = data.children.map(c => {
+                    const t = getTheme(c.theme);
+                    return `
+                        <div class="px-3">
+                            <div class="text-xs font-semibold text-slate-500 uppercase tracking-wide">${escapeHtml(c.name)}</div>
+                            <div class="text-xl font-bold ${t.textAccent}">${formatKr(getMonthEarned(c))}</div>
+                        </div>
+                    `;
+                }).join('');
 
-            openModal({
-                emoji: '🎉',
-                title: 'Udbetal & start ny måned?',
-                bodyHtml: `
-                    <p class="mb-4">Alle afkrydsninger nulstilles, men <strong>alle børn og opgaver beholdes</strong>.</p>
-                    <div class="bg-amber-50 border border-amber-200 rounded-2xl p-3 flex flex-wrap justify-around gap-2">
-                        ${rows || '<span class="text-sm text-slate-500">Ingen børn oprettet endnu.</span>'}
-                    </div>
-                `,
-                confirmText: 'Ja, nulstil måned',
-                confirmClass: 'bg-emerald-500 hover:bg-emerald-600 shadow-emerald-500/30',
-                onConfirm: () => {
-                    data.completion = {};
-                    activeWeek = 1;
-                    activeDay = getTodayId();
-                    saveData();
-                    launchConfetti(window.innerWidth / 2, window.innerHeight / 2, ['#10b981', '#facc15', '#38bdf8', '#a855f7'], 80);
-                    showToast('Ny måned er startet!');
-                    render();
-                }
-            });
+                openModal({
+                    emoji: '🎉',
+                    title: 'Udbetal & start ny måned?',
+                    bodyHtml: `
+                        <p class="mb-4">Alle afkrydsninger nulstilles, men <strong>alle børn og opgaver beholdes</strong>.</p>
+                        <div class="bg-amber-50 border border-amber-200 rounded-2xl p-3 flex flex-wrap justify-around gap-2">
+                            ${rows || '<span class="text-sm text-slate-500">Ingen børn oprettet endnu.</span>'}
+                        </div>
+                    `,
+                    confirmText: 'Ja, nulstil måned',
+                    confirmClass: 'bg-emerald-500 hover:bg-emerald-600 shadow-emerald-500/30',
+                    onConfirm: () => {
+                        data.completion = {};
+                        goToToday();
+                        saveData();
+                        launchConfetti(window.innerWidth / 2, window.innerHeight / 2, ['#10b981', '#facc15', '#38bdf8', '#a855f7'], 80);
+                        showToast('Ny måned er startet!');
+                        render();
+                    }
+                });
+            }, 'Kun forældre kan udbetale og nulstille måneden');
         }
 
         /**
@@ -966,31 +1196,35 @@
          */
         function changeFamilyCode(event) {
             event.preventDefault();
-            const input = document.getElementById('family-code-input');
-            const newCode = sanitizeFamilyCode(input ? input.value : '');
-            if (!newCode) {
-                showToast('Indtast en gyldig familiekode (bogstaver/tal)');
-                return;
-            }
-            familyCode = newCode;
-            persistFamilyCode(familyCode);
-            subscribeToFamily(familyCode);
-            showToast(`Skiftede til familiekode: ${familyCode}`);
+            requireParentPin(() => {
+                const input = document.getElementById('family-code-input');
+                const newCode = sanitizeFamilyCode(input ? input.value : '');
+                if (!newCode) {
+                    showToast('Indtast en gyldig familiekode (bogstaver/tal)');
+                    return;
+                }
+                familyCode = newCode;
+                persistFamilyCode(familyCode);
+                subscribeToFamily(familyCode);
+                showToast(`Skiftede til familiekode: ${familyCode}`);
+            });
         }
 
         function generateNewFamilyCode() {
-            const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-            let part = '';
-            for (let i = 0; i < 6; i++) {
-                part += chars[Math.floor(Math.random() * chars.length)];
-            }
-            const code = `FAM-${part}`;
-            const input = document.getElementById('family-code-input');
-            if (input) input.value = code;
-            familyCode = code;
-            persistFamilyCode(familyCode);
-            subscribeToFamily(familyCode);
-            showToast(`Ny familiekode oprettet: ${code}`);
+            requireParentPin(() => {
+                const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+                let part = '';
+                for (let i = 0; i < 6; i++) {
+                    part += chars[Math.floor(Math.random() * chars.length)];
+                }
+                const code = `FAM-${part}`;
+                const input = document.getElementById('family-code-input');
+                if (input) input.value = code;
+                familyCode = code;
+                persistFamilyCode(familyCode);
+                subscribeToFamily(familyCode);
+                showToast(`Ny familiekode oprettet: ${code}`);
+            });
         }
 
         function copyFamilyCode() {
@@ -1046,7 +1280,7 @@
                         ? 'bg-slate-800 text-white shadow-md shadow-slate-800/25'
                         : 'text-slate-600 hover:bg-slate-100'
                 }" title="Rediger / Indstillinger">
-                    <span class="text-xl">⚙️</span>
+                    <span class="text-xl">${parentUnlocked ? '⚙️' : '🔒'}</span>
                     <span class="hidden sm:inline whitespace-nowrap">Rediger</span>
                 </button>
             `;
@@ -1056,6 +1290,8 @@
             const theme = getTheme(child.theme);
             const totalTasks = child.tasks.length;
             const currentDayObj = DAYS.find(d => d.id === activeDay) || DAYS[0];
+            const today = getDanishDateParts();
+            const isViewingToday = activeWeek === today.week && activeDay === today.dayId;
 
             const dayEarned = getDayEarned(child, activeWeek, activeDay);
             const dayDone = getDayCompletedCount(child, activeWeek, activeDay);
@@ -1086,6 +1322,7 @@
             // Dagsvælger (Man–Søn) med statusprikker
             const dayButtonsHtml = DAYS.map(d => {
                 const isSelected = d.id === activeDay;
+                const isToday = d.id === today.dayId && activeWeek === today.week;
                 const doneCount = getDayCompletedCount(child, activeWeek, d.id);
                 const maxDots = Math.min(doneCount, 8);
                 const dotsHtml = doneCount > 0
@@ -1097,11 +1334,12 @@
                     : `<span class="text-[11px] font-medium mt-0.5 ${isSelected ? 'text-white/75' : 'text-slate-300'}">0/${totalTasks}</span>`;
 
                 return `
-                    <button onclick="switchDay('${d.id}')" class="flex-1 min-w-[46px] py-2.5 px-1 rounded-2xl font-bold transition-all active:scale-95 flex flex-col items-center justify-start border-2 ${
+                    <button onclick="switchDay('${d.id}')" class="flex-1 min-w-[46px] py-2.5 px-1 rounded-2xl font-bold transition-all active:scale-95 flex flex-col items-center justify-start border-2 relative ${
                         isSelected
                             ? theme.dayActive
                             : 'bg-white text-slate-600 border-slate-200/80 hover:border-slate-300'
                     }">
+                        ${isToday ? `<span class="text-[9px] uppercase tracking-wider px-1.5 rounded-full mb-0.5 ${isSelected ? 'bg-white/25 text-white' : 'bg-amber-100 text-amber-800'}">I dag</span>` : ''}
                         <span class="text-sm sm:text-base leading-tight">${d.short}</span>
                         ${dotsHtml}
                     </button>
@@ -1155,15 +1393,20 @@
                         <div class="text-4xl mb-2">📝</div>
                         <p class="text-slate-600 font-semibold text-lg mb-3">${escapeHtml(child.name)} har ingen opgaver endnu.</p>
                         <button onclick="settingsChildId='${child.id}'; switchTab('settings')" class="py-3 px-6 rounded-2xl font-bold text-white bg-slate-800 hover:bg-slate-700 transition">
-                            ⚙️ Tilføj opgaver under Rediger
+                            🔒 Tilføj opgaver under Rediger
                         </button>
                     </div>
                 `;
 
             return `
-                <!-- Ugevælger -->
-                <div class="flex gap-2 sm:gap-3 overflow-x-auto no-scrollbar pb-1">
+                <!-- Ugevælger + I dag genvej -->
+                <div class="flex items-center gap-2 sm:gap-3 overflow-x-auto no-scrollbar pb-1">
                     ${weekButtonsHtml}
+                    ${!isViewingToday ? `
+                        <button onclick="goToToday()" class="shrink-0 py-2.5 px-3.5 rounded-2xl font-bold text-xs sm:text-sm bg-amber-100 hover:bg-amber-200 text-amber-900 border-2 border-amber-300 active:scale-95 transition whitespace-nowrap">
+                            📅 I dag
+                        </button>
+                    ` : ''}
                 </div>
 
                 <!-- Dagsvælger -->
@@ -1256,13 +1499,14 @@
                         ${formatKr(grandTotal)}
                     </div>
                     <button onclick="requestResetMonth()" class="w-full sm:w-auto py-4 px-8 rounded-2xl font-bold text-lg text-white bg-emerald-500 hover:bg-emerald-600 active:scale-95 shadow-lg shadow-emerald-500/30 transition inline-flex items-center justify-center gap-2">
-                        <span>💸</span> Udbetal & start ny måned
+                        <span>${parentUnlocked ? '💸' : '🔒'}</span> Udbetal & start ny måned
                     </button>
                 </section>
             `;
         }
 
         function renderSettingsView() {
+            const sec = data.security || { pin: DEFAULT_PIN, lockCheckmarks: false, lockUncheck: true };
             const themeOptionsHtml = (selectedKey) =>
                 Object.entries(THEMES).map(([key, t]) =>
                     `<option value="${key}" ${key === selectedKey ? 'selected' : ''}>${t.label}</option>`
@@ -1274,7 +1518,6 @@
                 </datalist>
             `;
 
-            // 1. Liste over børn
             const childrenListHtml = data.children.map(child => {
                 const theme = getTheme(child.theme);
                 return `
@@ -1311,7 +1554,6 @@
                 `;
             }).join('');
 
-            // 2. Centralt opgavebibliotek
             const centralList = Array.isArray(data.centralTasks) ? data.centralTasks : [];
             const centralEditorHtml = centralList.map(ct => {
                 const assignButtons = data.children.map(child => {
@@ -1373,7 +1615,6 @@
                 </label>
             `).join('');
 
-            // 3. Opgaver for valgt barn (hvis man vil rette individuelt beløb/rækkefølge)
             if (settingsChildId && !getChildById(settingsChildId)) {
                 settingsChildId = data.children.length > 0 ? data.children[0].id : null;
             }
@@ -1424,6 +1665,54 @@
 
             return `
                 ${emojiDatalist}
+
+                <!-- SEKTION: BØRNESIKRING & PIN -->
+                <section class="bg-white rounded-3xl p-5 sm:p-6 shadow-sm border-2 border-amber-200/90 space-y-4">
+                    <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div>
+                            <h2 class="text-xl sm:text-2xl font-bold text-slate-800 flex items-center gap-2">
+                                <span>🔐</span> Børnesikring & PIN-kode
+                            </h2>
+                            <p class="text-xs sm:text-sm text-slate-500 font-medium mt-0.5">
+                                Beskytter Rediger, udbetaling, sletning og valgfrie flueben med PIN-kode på tværs af familiens enheder.
+                            </p>
+                        </div>
+                        <button type="button" onclick="handleParentLockButton()" class="shrink-0 py-2 px-4 rounded-2xl font-bold text-sm bg-slate-800 text-white hover:bg-slate-700 transition">
+                            🔒 Lås nu
+                        </button>
+                    </div>
+
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <label class="flex items-center justify-between gap-3 bg-slate-50 border border-slate-200 rounded-2xl p-3.5 cursor-pointer">
+                            <div>
+                                <div class="font-bold text-sm text-slate-800">Kræv PIN for at fjerne flueben</div>
+                                <div class="text-xs text-slate-500">Børn kan ikke fortryde en klaret opgave</div>
+                            </div>
+                            <input type="checkbox" ${sec.lockUncheck !== false ? 'checked' : ''}
+                                   onchange="updateSecuritySettings('lockUncheck', this.checked)"
+                                   class="w-5 h-5 accent-slate-800">
+                        </label>
+                        <label class="flex items-center justify-between gap-3 bg-slate-50 border border-slate-200 rounded-2xl p-3.5 cursor-pointer">
+                            <div>
+                                <div class="font-bold text-sm text-slate-800">Kræv PIN for at vinke af</div>
+                                <div class="text-xs text-slate-500">Kun forældre kan godkende opgaver</div>
+                            </div>
+                            <input type="checkbox" ${sec.lockCheckmarks ? 'checked' : ''}
+                                   onchange="updateSecuritySettings('lockCheckmarks', this.checked)"
+                                   class="w-5 h-5 accent-slate-800">
+                        </label>
+                    </div>
+
+                    <div class="flex flex-col sm:flex-row gap-2.5 items-stretch sm:items-center">
+                        <input id="new-pin-input" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="8" value="${escapeHtml(sec.pin)}"
+                               placeholder="Ny PIN (min. 4 cifre)"
+                               class="bg-slate-50 border border-slate-300 rounded-2xl px-4 py-2.5 font-bold tracking-widest text-slate-800 focus:outline-none focus:ring-2 focus:ring-amber-400">
+                        <button type="button" onclick="updateSecuritySettings('pin', document.getElementById('new-pin-input').value)"
+                                class="py-2.5 px-5 rounded-2xl font-bold text-white bg-amber-500 hover:bg-amber-600 transition whitespace-nowrap">
+                            Gem PIN
+                        </button>
+                    </div>
+                </section>
 
                 <!-- SEKTION 0: FAMILIEKODE & SYNKRONISERING -->
                 <section class="bg-white rounded-3xl p-5 sm:p-6 shadow-sm border-2 border-emerald-200/80 space-y-4">
@@ -1574,11 +1863,17 @@
         }
 
         function render() {
+            updateHeaderPills();
             renderNav();
             const container = document.getElementById('app-content');
             if (activeTab === 'summary') {
                 container.innerHTML = renderSummaryView();
             } else if (activeTab === 'settings') {
+                if (!parentUnlocked) {
+                    activeTab = data.children.length > 0 ? data.children[0].id : 'summary';
+                    render();
+                    return;
+                }
                 container.innerHTML = renderSettingsView();
             } else {
                 const child = getChildById(activeTab) || data.children[0];
@@ -1586,8 +1881,8 @@
                     activeTab = child.id;
                     container.innerHTML = renderChildView(child);
                 } else {
-                    activeTab = 'settings';
-                    container.innerHTML = renderSettingsView();
+                    activeTab = 'summary';
+                    container.innerHTML = renderSummaryView();
                 }
             }
         }
@@ -1657,6 +1952,7 @@
         // Gør funktioner tilgængelige for inline onclick/onchange handlers i HTML
         Object.assign(window, {
             switchTab,
+            goToToday,
             switchWeek,
             switchDay,
             toggleTask,
@@ -1673,6 +1969,10 @@
             deleteTask,
             requestResetMonth,
             closeModal,
+            closePinModal,
+            submitPinModal,
+            handleParentLockButton,
+            updateSecuritySettings,
             changeFamilyCode,
             generateNewFamilyCode,
             copyFamilyCode
@@ -1680,7 +1980,7 @@
 
         // Start appen og Firebase-forbindelsen når siden er indlæst
         window.onload = function () {
-            render();
+            goToToday();
             initFirebase();
         };
     </script>
