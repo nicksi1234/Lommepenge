@@ -167,9 +167,9 @@
         const FAMILY_CODE_COOKIE = 'lommepenge_family_code';
         const DEFAULT_FAMILY_CODE = 'ALFRED-LUNA-2027';
         const DEFAULT_PIN = '1234';
+        const PARENT_UNLOCK_MS = 60000;
         const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
 
-        const WEEKS = [1, 2, 3, 4];
         const DAYS = [
             { id: 'man', short: 'Man', full: 'Mandag' },
             { id: 'tir', short: 'Tir', full: 'Tirsdag' },
@@ -276,8 +276,40 @@
         };
 
         /**
-         * DATO-HJÆLPERE (lokal tid i Danmark)
+         * ISO-8601 DATO- & UGE-HJÆLPERE (lokal tid i Danmark)
          */
+        function getIsoWeekInfo(year, month, day) {
+            const utcDate = new Date(Date.UTC(year, month - 1, day));
+            const dayNum = utcDate.getUTCDay() || 7; // Man = 1, ..., Søn = 7
+            utcDate.setUTCDate(utcDate.getUTCDate() + 4 - dayNum);
+            const isoYear = utcDate.getUTCFullYear();
+            const yearStart = new Date(Date.UTC(isoYear, 0, 1));
+            const isoWeek = Math.ceil((((utcDate - yearStart) / 86400000) + 1) / 7);
+            return { isoYear, isoWeek };
+        }
+
+        function getIsoWeeksInYear(isoYear) {
+            return getIsoWeekInfo(isoYear, 12, 28).isoWeek;
+        }
+
+        function shiftIsoWeek(isoYear, isoWeek, deltaWeeks) {
+            let y = isoYear;
+            let w = isoWeek + deltaWeeks;
+            while (w < 1) {
+                y -= 1;
+                w += getIsoWeeksInYear(y);
+            }
+            while (w > getIsoWeeksInYear(y)) {
+                w -= getIsoWeeksInYear(y);
+                y += 1;
+            }
+            return { isoYear: y, isoWeek: w };
+        }
+
+        function formatWeekKey(isoYear, isoWeek) {
+            return `${isoYear}-W${String(isoWeek).padStart(2, '0')}`;
+        }
+
         function getDanishDateParts() {
             const now = new Date();
             const parts = new Intl.DateTimeFormat('en-CA', {
@@ -292,7 +324,7 @@
             const utcDate = new Date(Date.UTC(year, month - 1, day));
             const weekday = utcDate.getUTCDay(); // 0 = søn, 1 = man, ..., 6 = lør
             const dayMap = ['son', 'man', 'tir', 'ons', 'tor', 'fre', 'lor'];
-            const week = Math.min(4, Math.max(1, Math.ceil(day / 7)));
+            const { isoYear, isoWeek } = getIsoWeekInfo(year, month, day);
             const formatted = new Intl.DateTimeFormat('da-DK', {
                 timeZone: 'Europe/Copenhagen',
                 weekday: 'short',
@@ -303,18 +335,30 @@
                 year,
                 month,
                 day,
-                week,
+                isoYear,
+                isoWeek,
+                weekKey: formatWeekKey(isoYear, isoWeek),
                 dayId: dayMap[weekday],
                 formatted
             };
         }
 
-        function getTodayId() {
-            return getDanishDateParts().dayId;
+        function getVisibleWeeks() {
+            const today = getDanishDateParts();
+            return [0, 1, 2, 3].map(offset => {
+                const info = shiftIsoWeek(today.isoYear, today.isoWeek, offset);
+                return {
+                    ...info,
+                    key: formatWeekKey(info.isoYear, info.isoWeek),
+                    legacyNumber: offset + 1
+                };
+            });
         }
 
-        function getTodayWeek() {
-            return getDanishDateParts().week;
+        function getWeekLabel(weekKey) {
+            const match = String(weekKey || '').match(/^(\d{4})-W(\d{2})$/);
+            if (match) return `Uge ${Number(match[2])}`;
+            return `Uge ${weekKey}`;
         }
 
         /**
@@ -464,7 +508,7 @@
             const dateParts = getDanishDateParts();
             const todayLabel = document.getElementById('today-label');
             if (todayLabel) {
-                todayLabel.textContent = `${dateParts.formatted} · Uge ${dateParts.week}`;
+                todayLabel.textContent = `${dateParts.formatted} · Uge ${dateParts.isoWeek}`;
             }
             const lockIcon = document.getElementById('parent-lock-icon');
             const lockText = document.getElementById('parent-lock-text');
@@ -472,7 +516,7 @@
             if (lockIcon && lockText && lockPill) {
                 if (parentUnlocked) {
                     lockIcon.textContent = '🔓';
-                    lockText.textContent = 'Forældre låst op';
+                    lockText.textContent = 'Forældre låst op (60s)';
                     lockPill.className = 'inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-amber-100 hover:bg-amber-200 border border-amber-300 shadow-sm text-xs font-bold text-amber-900 active:scale-95 transition';
                 } else {
                     lockIcon.textContent = '🔒';
@@ -612,21 +656,43 @@
         /**
          * APP STATE
          */
+        const initialDate = getDanishDateParts();
         let data = getDefaultData();
         let activeTab = data.children.length > 0 ? data.children[0].id : 'settings';
-        let activeWeek = getTodayWeek();
-        let activeDay = getTodayId();
+        let activeWeek = initialDate.weekKey;
+        let activeDay = initialDate.dayId;
         let settingsChildId = data.children.length > 0 ? data.children[0].id : null;
         let parentUnlocked = false;
         let pendingPinCallback = null;
+        let lockTimer = null;
         let modalConfirmAction = null;
         let toastTimer = null;
 
         /**
-         * FORÆLDRELÅS / PIN-HJÆLPERE
+         * FORÆLDRELÅS / PIN-HJÆLPERE (60 sek. auto-lås)
          */
+        function clearAutoLock() {
+            clearTimeout(lockTimer);
+            lockTimer = null;
+        }
+
+        function armAutoLock(ms = PARENT_UNLOCK_MS) {
+            clearAutoLock();
+            lockTimer = setTimeout(() => {
+                if (!parentUnlocked) return;
+                parentUnlocked = false;
+                if (activeTab === 'settings') {
+                    activeTab = data.children.length > 0 ? data.children[0].id : 'summary';
+                }
+                updateHeaderPills();
+                showToast('Forældrelås aktiveret igen');
+                render();
+            }, ms);
+        }
+
         function requireParentPin(onSuccess, subtitle = 'Indtast PIN-kode for at fortsætte') {
             if (parentUnlocked) {
+                armAutoLock();
                 onSuccess();
                 return;
             }
@@ -656,10 +722,11 @@
             const expected = String((data.security && data.security.pin) || DEFAULT_PIN);
             if (entered === expected) {
                 parentUnlocked = true;
+                armAutoLock();
                 const cb = pendingPinCallback;
                 closePinModal();
                 updateHeaderPills();
-                showToast('Forældretilstand låst op');
+                showToast('Forældretilstand låst op (60 sek.)');
                 if (cb) cb();
             } else {
                 document.getElementById('pin-modal-error').classList.remove('hidden');
@@ -669,6 +736,7 @@
 
         function handleParentLockButton() {
             if (parentUnlocked) {
+                clearAutoLock();
                 parentUnlocked = false;
                 if (activeTab === 'settings') {
                     activeTab = data.children.length > 0 ? data.children[0].id : 'summary';
@@ -715,38 +783,42 @@
             return data.children.find(c => c.id === id) || null;
         }
 
-        function getDayCompletions(childId, week, dayId) {
-            return (((data.completion || {})[childId] || {})[week] || {})[dayId] || {};
+        function getDayCompletions(childId, weekKey, dayId) {
+            const childComp = (data.completion || {})[childId] || {};
+            const weekComp = childComp[weekKey] || childComp[String(weekKey)] || {};
+            return weekComp[dayId] || {};
         }
 
-        function isTaskDone(childId, week, dayId, taskId) {
-            return !!getDayCompletions(childId, week, dayId)[taskId];
+        function isTaskDone(childId, weekKey, dayId, taskId) {
+            return !!getDayCompletions(childId, weekKey, dayId)[taskId];
         }
 
-        function getDayEarned(child, week, dayId) {
-            const comp = getDayCompletions(child.id, week, dayId);
+        function getDayEarned(child, weekKey, dayId) {
+            const comp = getDayCompletions(child.id, weekKey, dayId);
             return child.tasks.reduce((sum, t) => sum + (comp[t.id] ? (Number(t.amount) || 0) : 0), 0);
         }
 
-        function getDayCompletedCount(child, week, dayId) {
-            const comp = getDayCompletions(child.id, week, dayId);
+        function getDayCompletedCount(child, weekKey, dayId) {
+            const comp = getDayCompletions(child.id, weekKey, dayId);
             return child.tasks.filter(t => comp[t.id]).length;
         }
 
-        function getWeekEarned(child, week) {
-            return DAYS.reduce((sum, d) => sum + getDayEarned(child, week, d.id), 0);
+        function getWeekEarned(child, weekKey) {
+            return DAYS.reduce((sum, d) => sum + getDayEarned(child, weekKey, d.id), 0);
         }
 
-        function getWeekCompletedCount(child, week) {
-            return DAYS.reduce((sum, d) => sum + getDayCompletedCount(child, week, d.id), 0);
+        function getWeekCompletedCount(child, weekKey) {
+            return DAYS.reduce((sum, d) => sum + getDayCompletedCount(child, weekKey, d.id), 0);
         }
 
         function getMonthEarned(child) {
-            return WEEKS.reduce((sum, w) => sum + getWeekEarned(child, w), 0);
+            const keys = getVisibleWeeks().map(w => w.key);
+            return keys.reduce((sum, k) => sum + getWeekEarned(child, k), 0);
         }
 
         function getMonthCompletedCount(child) {
-            return WEEKS.reduce((sum, w) => sum + getWeekCompletedCount(child, w), 0);
+            const keys = getVisibleWeeks().map(w => w.key);
+            return keys.reduce((sum, k) => sum + getWeekCompletedCount(child, k), 0);
         }
 
         function showToast(message) {
@@ -806,13 +878,13 @@
 
         function goToToday() {
             const today = getDanishDateParts();
-            activeWeek = today.week;
+            activeWeek = today.weekKey;
             activeDay = today.dayId;
             render();
         }
 
-        function switchWeek(week) {
-            activeWeek = week;
+        function switchWeek(weekKey) {
+            activeWeek = String(weekKey);
             render();
         }
 
@@ -834,6 +906,10 @@
                         : 'Indtast forældre-PIN for at vinke opgaver af'
                 );
                 return;
+            }
+
+            if (needsPin && parentUnlocked) {
+                armAutoLock();
             }
 
             if (!data.completion[childId]) data.completion[childId] = {};
@@ -1291,7 +1367,8 @@
             const totalTasks = child.tasks.length;
             const currentDayObj = DAYS.find(d => d.id === activeDay) || DAYS[0];
             const today = getDanishDateParts();
-            const isViewingToday = activeWeek === today.week && activeDay === today.dayId;
+            const isViewingToday = activeWeek === today.weekKey && activeDay === today.dayId;
+            const visibleWeeks = getVisibleWeeks();
 
             const dayEarned = getDayEarned(child, activeWeek, activeDay);
             const dayDone = getDayCompletedCount(child, activeWeek, activeDay);
@@ -1300,18 +1377,18 @@
             const weekEarned = getWeekEarned(child, activeWeek);
             const monthEarned = getMonthEarned(child);
 
-            // Ugevælger
-            const weekButtonsHtml = WEEKS.map(w => {
-                const isSelected = w === activeWeek;
-                const wEarned = getWeekEarned(child, w);
-                const wDone = getWeekCompletedCount(child, w);
+            // ISO-ugevælger
+            const weekButtonsHtml = visibleWeeks.map(w => {
+                const isSelected = w.key === activeWeek;
+                const wEarned = getWeekEarned(child, w.key);
+                const wDone = getWeekCompletedCount(child, w.key);
                 return `
-                    <button onclick="switchWeek(${w})" class="flex-1 min-w-[78px] py-2.5 px-2 rounded-2xl font-bold transition-all active:scale-95 flex flex-col items-center justify-center border-2 ${
+                    <button onclick="switchWeek('${w.key}')" class="flex-1 min-w-[78px] py-2.5 px-2 rounded-2xl font-bold transition-all active:scale-95 flex flex-col items-center justify-center border-2 ${
                         isSelected
                             ? 'bg-slate-800 text-white border-slate-800 shadow-md'
                             : 'bg-white text-slate-600 border-slate-200 hover:border-slate-300'
                     }">
-                        <span class="text-sm sm:text-base">Uge ${w}</span>
+                        <span class="text-sm sm:text-base">Uge ${w.isoWeek}</span>
                         <span class="text-xs font-semibold ${isSelected ? 'text-amber-300' : 'text-slate-400'}">
                             ${formatKr(wEarned)} ${wDone > 0 ? `(${wDone})` : ''}
                         </span>
@@ -1322,7 +1399,7 @@
             // Dagsvælger (Man–Søn) med statusprikker
             const dayButtonsHtml = DAYS.map(d => {
                 const isSelected = d.id === activeDay;
-                const isToday = d.id === today.dayId && activeWeek === today.week;
+                const isToday = d.id === today.dayId && activeWeek === today.weekKey;
                 const doneCount = getDayCompletedCount(child, activeWeek, d.id);
                 const maxDots = Math.min(doneCount, 8);
                 const dotsHtml = doneCount > 0
@@ -1422,14 +1499,14 @@
                         <div class="text-[11px] sm:text-xs text-slate-400 font-medium">${dayDone} af ${totalTasks}</div>
                     </div>
                     <div class="bg-white rounded-3xl p-3.5 sm:p-5 shadow-sm border border-slate-200/70 text-center">
-                        <div class="text-[11px] sm:text-xs font-semibold text-slate-500 uppercase tracking-wide">Denne uge (Uge ${activeWeek})</div>
+                        <div class="text-[11px] sm:text-xs font-semibold text-slate-500 uppercase tracking-wide">Valgt uge (${getWeekLabel(activeWeek)})</div>
                         <div class="text-xl sm:text-3xl font-bold text-slate-800 mt-0.5">${formatKr(weekEarned)}</div>
                         <div class="text-[11px] sm:text-xs text-slate-400 font-medium">Man–Søn</div>
                     </div>
                     <div class="bg-white rounded-3xl p-3.5 sm:p-5 shadow-sm border border-slate-200/70 text-center">
-                        <div class="text-[11px] sm:text-xs font-semibold text-slate-500 uppercase tracking-wide">Denne måned</div>
+                        <div class="text-[11px] sm:text-xs font-semibold text-slate-500 uppercase tracking-wide">4-ugers total</div>
                         <div class="text-xl sm:text-3xl font-bold text-emerald-600 mt-0.5">${formatKr(monthEarned)}</div>
-                        <div class="text-[11px] sm:text-xs text-slate-400 font-medium">Uge 1–4</div>
+                        <div class="text-[11px] sm:text-xs text-slate-400 font-medium">4 ISO-uger</div>
                     </div>
                 </section>
 
@@ -1455,15 +1532,16 @@
 
         function renderSummaryView() {
             const grandTotal = data.children.reduce((sum, c) => sum + getMonthEarned(c), 0);
+            const visibleWeeks = getVisibleWeeks();
 
             const cardsHtml = data.children.map(child => {
                 const theme = getTheme(child.theme);
                 const monthTotal = getMonthEarned(child);
                 const monthDone = getMonthCompletedCount(child);
-                const weeksHtml = WEEKS.map(w => `
+                const weeksHtml = visibleWeeks.map(w => `
                     <div class="flex items-center justify-between py-2.5 border-b border-slate-100 last:border-0 text-base">
-                        <span class="font-medium text-slate-600">Uge ${w} <span class="text-xs text-slate-400">(${getWeekCompletedCount(child, w)} opgaver)</span></span>
-                        <span class="font-bold text-slate-800">${formatKr(getWeekEarned(child, w))}</span>
+                        <span class="font-medium text-slate-600">Uge ${w.isoWeek} <span class="text-xs text-slate-400">(${getWeekCompletedCount(child, w.key)} opgaver)</span></span>
+                        <span class="font-bold text-slate-800">${formatKr(getWeekEarned(child, w.key))}</span>
                     </div>
                 `).join('');
 
@@ -1674,7 +1752,7 @@
                                 <span>🔐</span> Børnesikring & PIN-kode
                             </h2>
                             <p class="text-xs sm:text-sm text-slate-500 font-medium mt-0.5">
-                                Beskytter Rediger, udbetaling, sletning og valgfrie flueben med PIN-kode på tværs af familiens enheder.
+                                Beskytter Rediger, udbetaling, sletning og valgfrie flueben med PIN-kode (auto-låser efter 60 sek.).
                             </p>
                         </div>
                         <button type="button" onclick="handleParentLockButton()" class="shrink-0 py-2 px-4 rounded-2xl font-bold text-sm bg-slate-800 text-white hover:bg-slate-700 transition">
