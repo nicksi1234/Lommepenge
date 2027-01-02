@@ -362,7 +362,7 @@
         }
 
         /**
-         * STARTDATA (Alfred & Luna) + centralTasks + sikkerhedsindstillinger
+         * STARTDATA (Alfred & Luna) + centralTasks + extraTasks + sikkerhedsindstillinger
          */
         function getDefaultData() {
             const defaultChildren = [
@@ -403,6 +403,7 @@
                 children: defaultChildren,
                 centralTasks: [],
                 completion: {},
+                extraTasks: {},
                 security: {
                     pin: DEFAULT_PIN,
                     lockCheckmarks: false,
@@ -447,6 +448,7 @@
                 children: safeChildren,
                 centralTasks: central,
                 completion: rawData.completion || {},
+                extraTasks: rawData.extraTasks || {},
                 security: {
                     pin: String(sec.pin || DEFAULT_PIN).replace(/\D/g, '') || DEFAULT_PIN,
                     lockCheckmarks: !!sec.lockCheckmarks,
@@ -579,6 +581,7 @@
                         if (remote && Array.isArray(remote.children)) {
                             const needsMigration = !Array.isArray(remote.centralTasks) ||
                                 !remote.security ||
+                                !remote.extraTasks ||
                                 remote.children.some(c => Array.isArray(c.tasks) && c.tasks.some(t => !t.centralId));
                             data = ensureCentralTasks(remote);
                             if (needsMigration) {
@@ -594,6 +597,7 @@
                                 children: data.children,
                                 centralTasks: data.centralTasks,
                                 completion: data.completion,
+                                extraTasks: data.extraTasks,
                                 security: data.security,
                                 updatedAt: Date.now()
                             });
@@ -624,6 +628,7 @@
                     children: data.children,
                     centralTasks: data.centralTasks || [],
                     completion: data.completion || {},
+                    extraTasks: data.extraTasks || {},
                     security: data.security || { pin: DEFAULT_PIN, lockCheckmarks: false, lockUncheck: true },
                     updatedAt: Date.now()
                 });
@@ -661,7 +666,6 @@
         let activeTab = data.children.length > 0 ? data.children[0].id : 'settings';
         let activeWeek = initialDate.weekKey;
         let activeDay = initialDate.dayId;
-        let settingsChildId = data.children.length > 0 ? data.children[0].id : null;
         let parentUnlocked = false;
         let pendingPinCallback = null;
         let lockTimer = null;
@@ -773,7 +777,7 @@
         }
 
         /**
-         * HJÆLPERE TIL BEREGNINGER
+         * HJÆLPERE TIL BEREGNINGER + EKSTRA ENGANGSOPGAVER
          */
         function getTheme(themeKey) {
             return THEMES[themeKey] || THEMES.blue;
@@ -789,18 +793,30 @@
             return weekComp[dayId] || {};
         }
 
+        function getDayExtraTasks(childId, weekKey, dayId) {
+            const childExtras = (data.extraTasks || {})[childId] || {};
+            const weekExtras = childExtras[weekKey] || childExtras[String(weekKey)] || {};
+            const list = weekExtras[dayId];
+            return Array.isArray(list) ? list : [];
+        }
+
         function isTaskDone(childId, weekKey, dayId, taskId) {
             return !!getDayCompletions(childId, weekKey, dayId)[taskId];
         }
 
         function getDayEarned(child, weekKey, dayId) {
             const comp = getDayCompletions(child.id, weekKey, dayId);
-            return child.tasks.reduce((sum, t) => sum + (comp[t.id] ? (Number(t.amount) || 0) : 0), 0);
+            const regularEarned = child.tasks.reduce((sum, t) => sum + (comp[t.id] ? (Number(t.amount) || 0) : 0), 0);
+            const extras = getDayExtraTasks(child.id, weekKey, dayId);
+            const extraEarned = extras.reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
+            return regularEarned + extraEarned;
         }
 
         function getDayCompletedCount(child, weekKey, dayId) {
             const comp = getDayCompletions(child.id, weekKey, dayId);
-            return child.tasks.filter(t => comp[t.id]).length;
+            const regularDone = child.tasks.filter(t => comp[t.id]).length;
+            const extrasDone = getDayExtraTasks(child.id, weekKey, dayId).length;
+            return regularDone + extrasDone;
         }
 
         function getWeekEarned(child, weekKey) {
@@ -819,6 +835,75 @@
         function getMonthCompletedCount(child) {
             const keys = getVisibleWeeks().map(w => w.key);
             return keys.reduce((sum, k) => sum + getWeekCompletedCount(child, k), 0);
+        }
+
+        function addExtraTask(event, childId) {
+            event.preventDefault();
+            const sec = data.security || {};
+            if (sec.lockCheckmarks && !parentUnlocked) {
+                requireParentPin(() => addExtraTask(event, childId), 'Indtast forældre-PIN for at tilføje ekstra opgave');
+                return;
+            }
+            if (sec.lockCheckmarks && parentUnlocked) {
+                armAutoLock();
+            }
+
+            const titleInput = document.getElementById(`extra-title-${childId}`);
+            const amountInput = document.getElementById(`extra-amount-${childId}`);
+            const iconInput = document.getElementById(`extra-icon-${childId}`);
+
+            const title = titleInput ? titleInput.value.trim() : '';
+            const amount = parseFloat(String(amountInput ? amountInput.value : 0).replace(',', '.'));
+            const icon = (iconInput && iconInput.value.trim()) || '🎁';
+
+            if (!title) {
+                showToast('Skriv hvad ekstraopgaven gik ud på');
+                return;
+            }
+            if (isNaN(amount) || amount < 0) {
+                showToast('Indtast et gyldigt beløb i kr.');
+                return;
+            }
+
+            if (!data.extraTasks) data.extraTasks = {};
+            if (!data.extraTasks[childId]) data.extraTasks[childId] = {};
+            if (!data.extraTasks[childId][activeWeek]) data.extraTasks[childId][activeWeek] = {};
+            if (!Array.isArray(data.extraTasks[childId][activeWeek][activeDay])) {
+                data.extraTasks[childId][activeWeek][activeDay] = [];
+            }
+
+            data.extraTasks[childId][activeWeek][activeDay].push({
+                id: generateId('extra'),
+                title,
+                amount,
+                icon
+            });
+
+            saveData();
+            const child = getChildById(childId);
+            const theme = getTheme(child ? child.theme : 'blue');
+            launchConfetti(window.innerWidth / 2, window.innerHeight * 0.7, theme.confetti, 24);
+            showToast(`Ekstra opgave (${formatKr(amount)}) tilføjet!`);
+            render();
+        }
+
+        function deleteExtraTask(childId, extraId, event) {
+            if (event) event.stopPropagation();
+            const sec = data.security || {};
+            if ((sec.lockUncheck !== false || sec.lockCheckmarks) && !parentUnlocked) {
+                requireParentPin(() => deleteExtraTask(childId, extraId), 'Kun forældre kan fjerne en ekstra opgave');
+                return;
+            }
+            if (parentUnlocked) {
+                armAutoLock();
+            }
+
+            const extras = getDayExtraTasks(childId, activeWeek, activeDay);
+            const filtered = extras.filter(e => e.id !== extraId);
+            data.extraTasks[childId][activeWeek][activeDay] = filtered;
+            saveData();
+            showToast('Ekstra opgave fjernet');
+            render();
         }
 
         function showToast(message) {
@@ -959,7 +1044,6 @@
                 };
 
                 data.children.push(newChild);
-                settingsChildId = newChild.id;
                 saveData();
                 showToast(`${name} blev tilføjet!`);
                 render();
@@ -1002,11 +1086,9 @@
                     onConfirm: () => {
                         data.children = data.children.filter(c => c.id !== childId);
                         delete data.completion[childId];
+                        if (data.extraTasks) delete data.extraTasks[childId];
                         if (activeTab === childId) {
                             activeTab = data.children.length > 0 ? data.children[0].id : 'settings';
-                        }
-                        if (settingsChildId === childId) {
-                            settingsChildId = data.children.length > 0 ? data.children[0].id : null;
                         }
                         saveData();
                         showToast(`${child.name} blev fjernet`);
@@ -1146,90 +1228,6 @@
         }
 
         /**
-         * REDIGER / INDSTILLINGER – INDIVIDUELLE OPGAVER PR. BARN
-         */
-        function selectSettingsChild(childId) {
-            settingsChildId = childId;
-            render();
-        }
-
-        function addTask(event) {
-            event.preventDefault();
-            requireParentPin(() => {
-                const child = getChildById(settingsChildId);
-                if (!child) return;
-
-                const titleInput = document.getElementById('new-task-title');
-                const amountInput = document.getElementById('new-task-amount');
-                const iconInput = document.getElementById('new-task-icon');
-
-                const title = titleInput.value.trim();
-                const amount = parseFloat(String(amountInput.value).replace(',', '.'));
-                const icon = iconInput.value.trim() || '⭐';
-
-                if (!title) {
-                    showToast('Skriv en opgavetekst');
-                    return;
-                }
-
-                if (!Array.isArray(data.centralTasks)) data.centralTasks = [];
-                const centralTask = {
-                    id: generateId('central'),
-                    title,
-                    amount: isNaN(amount) || amount < 0 ? 0 : amount,
-                    icon
-                };
-                data.centralTasks.push(centralTask);
-
-                child.tasks.push({
-                    id: `${child.id}_${centralTask.id}`,
-                    centralId: centralTask.id,
-                    title: centralTask.title,
-                    amount: centralTask.amount,
-                    icon: centralTask.icon
-                });
-
-                saveData();
-                showToast('Ny opgave tilføjet!');
-                render();
-            });
-        }
-
-        function updateTask(childId, taskId, field, value) {
-            requireParentPin(() => {
-                const child = getChildById(childId);
-                if (!child) return;
-                const task = child.tasks.find(t => t.id === taskId);
-                if (!task) return;
-
-                if (field === 'title') {
-                    const trimmed = value.trim();
-                    if (!trimmed) return;
-                    task.title = trimmed;
-                } else if (field === 'amount') {
-                    const parsed = parseFloat(String(value).replace(',', '.'));
-                    task.amount = isNaN(parsed) || parsed < 0 ? 0 : parsed;
-                } else if (field === 'icon') {
-                    task.icon = value.trim() || '⭐';
-                }
-
-                saveData();
-                showToast('Opgave opdateret');
-            });
-        }
-
-        function deleteTask(childId, taskId) {
-            requireParentPin(() => {
-                const child = getChildById(childId);
-                if (!child) return;
-                child.tasks = child.tasks.filter(t => t.id !== taskId);
-                saveData();
-                showToast('Opgave fjernet fra barnet');
-                render();
-            });
-        }
-
-        /**
          * NULSTIL MÅNED (Udbetal & start ny måned)
          */
         function requestResetMonth() {
@@ -1248,7 +1246,7 @@
                     emoji: '🎉',
                     title: 'Udbetal & start ny måned?',
                     bodyHtml: `
-                        <p class="mb-4">Alle afkrydsninger nulstilles, men <strong>alle børn og opgaver beholdes</strong>.</p>
+                        <p class="mb-4">Alle afkrydsninger og ekstraopgaver nulstilles, men <strong>alle børn og opgaver beholdes</strong>.</p>
                         <div class="bg-amber-50 border border-amber-200 rounded-2xl p-3 flex flex-wrap justify-around gap-2">
                             ${rows || '<span class="text-sm text-slate-500">Ingen børn oprettet endnu.</span>'}
                         </div>
@@ -1257,6 +1255,7 @@
                     confirmClass: 'bg-emerald-500 hover:bg-emerald-600 shadow-emerald-500/30',
                     onConfirm: () => {
                         data.completion = {};
+                        data.extraTasks = {};
                         goToToday();
                         saveData();
                         launchConfetti(window.innerWidth / 2, window.innerHeight / 2, ['#10b981', '#facc15', '#38bdf8', '#a855f7'], 80);
@@ -1369,10 +1368,12 @@
             const today = getDanishDateParts();
             const isViewingToday = activeWeek === today.weekKey && activeDay === today.dayId;
             const visibleWeeks = getVisibleWeeks();
+            const extras = getDayExtraTasks(child.id, activeWeek, activeDay);
 
             const dayEarned = getDayEarned(child, activeWeek, activeDay);
             const dayDone = getDayCompletedCount(child, activeWeek, activeDay);
-            const dayPct = totalTasks > 0 ? Math.round((dayDone / totalTasks) * 100) : 0;
+            const regularDone = child.tasks.filter(t => isTaskDone(child.id, activeWeek, activeDay, t.id)).length;
+            const dayPct = totalTasks > 0 ? Math.round((regularDone / totalTasks) * 100) : 0;
 
             const weekEarned = getWeekEarned(child, activeWeek);
             const monthEarned = getMonthEarned(child);
@@ -1468,12 +1469,37 @@
                 : `
                     <div class="bg-white rounded-3xl p-8 text-center border-2 border-dashed border-slate-200">
                         <div class="text-4xl mb-2">📝</div>
-                        <p class="text-slate-600 font-semibold text-lg mb-3">${escapeHtml(child.name)} har ingen opgaver endnu.</p>
-                        <button onclick="settingsChildId='${child.id}'; switchTab('settings')" class="py-3 px-6 rounded-2xl font-bold text-white bg-slate-800 hover:bg-slate-700 transition">
-                            🔒 Tilføj opgaver under Rediger
+                        <p class="text-slate-600 font-semibold text-lg mb-3">${escapeHtml(child.name)} har ingen faste opgaver endnu.</p>
+                        <button onclick="switchTab('settings')" class="py-3 px-6 rounded-2xl font-bold text-white bg-slate-800 hover:bg-slate-700 transition">
+                            🔒 Tildel opgaver under Rediger
                         </button>
                     </div>
                 `;
+
+            // Ekstra engangsopgaver for valgt dag
+            const extrasListHtml = extras.map(extra => `
+                <div class="rounded-2xl p-3.5 sm:p-4 border-2 border-amber-300 bg-amber-50/70 flex items-center gap-3.5">
+                    <div class="w-12 h-12 rounded-2xl bg-white flex items-center justify-center text-2xl shrink-0 shadow-sm">
+                        ${escapeHtml(extra.icon || '🎁')}
+                    </div>
+                    <div class="flex-1 min-w-0">
+                        <div class="flex items-center gap-2 mb-0.5">
+                            <span class="text-xs font-bold bg-amber-200 text-amber-900 px-2.5 py-0.5 rounded-full">
+                                ${formatKr(extra.amount)}
+                            </span>
+                            <span class="text-[11px] font-bold text-amber-800 bg-white/80 px-2 py-0.5 rounded-full">Ekstra</span>
+                        </div>
+                        <div class="text-base sm:text-lg font-semibold text-slate-800 truncate">
+                            ${escapeHtml(extra.title)}
+                        </div>
+                    </div>
+                    <button type="button" onclick="deleteExtraTask('${child.id}', '${extra.id}', event)"
+                            class="py-2 px-3 rounded-xl font-bold text-rose-600 bg-white hover:bg-rose-50 border border-rose-200 active:scale-95 transition shrink-0"
+                            title="Fjern ekstra opgave">
+                        🗑️
+                    </button>
+                </div>
+            `).join('');
 
             return `
                 <!-- Ugevælger + I dag genvej -->
@@ -1496,7 +1522,7 @@
                     <div class="bg-white rounded-3xl p-3.5 sm:p-5 shadow-sm border border-slate-200/70 text-center">
                         <div class="text-[11px] sm:text-xs font-semibold text-slate-500 uppercase tracking-wide">I dag (${currentDayObj.short})</div>
                         <div class="text-xl sm:text-3xl font-bold ${theme.textAccent} mt-0.5">${formatKr(dayEarned)}</div>
-                        <div class="text-[11px] sm:text-xs text-slate-400 font-medium">${dayDone} af ${totalTasks}</div>
+                        <div class="text-[11px] sm:text-xs text-slate-400 font-medium">${dayDone} klaret</div>
                     </div>
                     <div class="bg-white rounded-3xl p-3.5 sm:p-5 shadow-sm border border-slate-200/70 text-center">
                         <div class="text-[11px] sm:text-xs font-semibold text-slate-500 uppercase tracking-wide">Valgt uge (${getWeekLabel(activeWeek)})</div>
@@ -1514,8 +1540,8 @@
                 <section class="bg-white rounded-3xl px-5 py-4 shadow-sm border border-slate-200/70">
                     <div class="flex items-center justify-between text-sm font-bold mb-2">
                         <span class="text-slate-600">${escapeHtml(child.emoji || '⭐')} ${escapeHtml(child.name)}s opgaver – ${currentDayObj.full}</span>
-                        <span class="${totalTasks > 0 && dayDone === totalTasks ? 'text-amber-600' : 'text-slate-500'}">
-                            ${totalTasks > 0 && dayDone === totalTasks ? '🎉 Alle klaret i dag!' : `${dayPct}%`}
+                        <span class="${totalTasks > 0 && regularDone === totalTasks ? 'text-amber-600' : 'text-slate-500'}">
+                            ${totalTasks > 0 && regularDone === totalTasks ? '🎉 Alle faste klaret!' : `${dayPct}%`}
                         </span>
                     </div>
                     <div class="w-full h-4 bg-slate-100 rounded-full overflow-hidden p-0.5">
@@ -1526,6 +1552,44 @@
                 <!-- Opgaveliste -->
                 <section class="space-y-3">
                     ${tasksHtml}
+                </section>
+
+                <!-- Ekstra engangsopgave i bunden af barnets opgaver -->
+                <section class="bg-white rounded-3xl p-5 sm:p-6 shadow-sm border-2 border-amber-200/80 space-y-3.5">
+                    <div>
+                        <h2 class="text-lg sm:text-xl font-bold text-slate-800 flex items-center gap-2">
+                            <span>🎁</span> Ekstra opgave – ${currentDayObj.full}
+                        </h2>
+                        <p class="text-xs sm:text-sm text-slate-500 font-medium mt-0.5">
+                            Engangsopgave kun for i dag (bliver ikke en fast opgave). Skriv selv beløbet.
+                        </p>
+                    </div>
+
+                    ${extras.length > 0 ? `<div class="space-y-2.5">${extrasListHtml}</div>` : ''}
+
+                    <datalist id="extra-emoji-presets">
+                        ${EMOJI_PRESETS.map(e => `<option value="${e}">`).join('')}
+                    </datalist>
+
+                    <form onsubmit="addExtraTask(event, '${child.id}')" class="flex flex-col sm:flex-row gap-2.5">
+                        <div class="flex gap-2 flex-1">
+                            <input id="extra-icon-${child.id}" type="text" list="extra-emoji-presets" value="🎁"
+                                   class="w-14 text-center text-2xl bg-slate-50 border border-slate-300 rounded-2xl py-2.5 focus:outline-none focus:ring-2 focus:ring-amber-400"
+                                   title="Vælg ikon">
+                            <input id="extra-title-${child.id}" type="text" placeholder="Fx hjulpet med at vaske bil..." required
+                                   class="flex-1 bg-slate-50 border border-slate-300 rounded-2xl px-4 py-3 font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-amber-400">
+                        </div>
+                        <div class="flex gap-2">
+                            <div class="flex items-center gap-1 bg-slate-50 border border-slate-300 rounded-2xl px-3 py-2.5">
+                                <input id="extra-amount-${child.id}" type="number" step="0.5" min="0" placeholder="0" required
+                                       class="w-20 text-right font-bold text-slate-800 bg-transparent focus:outline-none">
+                                <span class="text-xs font-bold text-slate-500">kr.</span>
+                            </div>
+                            <button type="submit" class="flex-1 sm:flex-none py-3 px-6 rounded-2xl font-bold text-white bg-amber-500 hover:bg-amber-600 active:scale-95 shadow-md shadow-amber-500/25 transition whitespace-nowrap">
+                                + Tilføj ekstra
+                            </button>
+                        </div>
+                    </form>
                 </section>
             `;
         }
@@ -1693,54 +1757,6 @@
                 </label>
             `).join('');
 
-            if (settingsChildId && !getChildById(settingsChildId)) {
-                settingsChildId = data.children.length > 0 ? data.children[0].id : null;
-            }
-            const selectedChild = getChildById(settingsChildId);
-
-            const childPillsHtml = data.children.map(c => {
-                const theme = getTheme(c.theme);
-                const isSelected = c.id === settingsChildId;
-                return `
-                    <button onclick="selectSettingsChild('${c.id}')" class="py-2 px-4 rounded-2xl font-bold text-sm transition active:scale-95 border-2 ${
-                        isSelected ? `${theme.tabActive} border-transparent` : 'bg-white text-slate-600 border-slate-200 hover:border-slate-300'
-                    }">
-                        ${escapeHtml(c.emoji || '⭐')} ${escapeHtml(c.name)}
-                    </button>
-                `;
-            }).join('');
-
-            const tasksEditorHtml = selectedChild
-                ? selectedChild.tasks.map(task => `
-                    <div class="bg-slate-50 rounded-2xl p-3 sm:p-4 border border-slate-200/80 flex flex-col sm:flex-row sm:items-center gap-2.5">
-                        <div class="flex items-center gap-2 flex-1 min-w-0">
-                            <input type="text" list="emoji-presets" value="${escapeHtml(task.icon || '⭐')}"
-                                   onchange="updateTask('${selectedChild.id}', '${task.id}', 'icon', this.value)"
-                                   class="w-12 text-center text-2xl bg-white border border-slate-300 rounded-xl py-1.5 focus:outline-none focus:ring-2 focus:ring-sky-400"
-                                   aria-label="Ikon">
-                            <input type="text" value="${escapeHtml(task.title)}"
-                                   onchange="updateTask('${selectedChild.id}', '${task.id}', 'title', this.value)"
-                                   class="flex-1 min-w-0 bg-white border border-slate-300 rounded-xl px-3 py-2 font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-sky-400"
-                                   aria-label="Opgavetekst">
-                        </div>
-                        <div class="flex items-center gap-2">
-                            <div class="flex items-center gap-1 bg-white border border-slate-300 rounded-xl px-2.5 py-2">
-                                <input type="number" step="0.5" min="0" value="${task.amount}"
-                                       onchange="updateTask('${selectedChild.id}', '${task.id}', 'amount', this.value)"
-                                       class="w-16 text-right font-bold text-slate-800 focus:outline-none"
-                                       aria-label="Beløb i kr.">
-                                <span class="text-xs text-slate-500 font-semibold">kr.</span>
-                            </div>
-                            <button onclick="deleteTask('${selectedChild.id}', '${task.id}')"
-                                    class="py-2 px-3 rounded-xl font-bold text-rose-600 bg-rose-50 hover:bg-rose-100 border border-rose-200 active:scale-95 transition"
-                                    title="Fjern opgave fra barnet">
-                                🗑️
-                            </button>
-                        </div>
-                    </div>
-                `).join('')
-                : '<p class="text-slate-500 text-sm">Tilføj et barn først for at redigere opgaver.</p>';
-
             return `
                 ${emojiDatalist}
 
@@ -1895,48 +1911,6 @@
                         ` : ''}
                     </form>
                 </section>
-
-                <!-- SEKTION 3: INDIVIDUELLE JUSTERINGER PR. BARN -->
-                <section class="bg-white rounded-3xl p-5 sm:p-6 shadow-sm border border-slate-200/80 space-y-4">
-                    <div>
-                        <h2 class="text-xl sm:text-2xl font-bold text-slate-800 flex items-center gap-2">
-                            <span>✅</span> Opgaver pr. barn (individuelle beløb)
-                        </h2>
-                        <p class="text-xs sm:text-sm text-slate-500 font-medium mt-0.5">
-                            Her kan du give et barn et særskilt beløb eller en særskilt tekst uden at ændre de andre børns opgave.
-                        </p>
-                    </div>
-
-                    <div class="flex flex-wrap gap-2">
-                        ${childPillsHtml}
-                    </div>
-
-                    <div class="space-y-2.5">
-                        ${tasksEditorHtml}
-                    </div>
-
-                    ${selectedChild ? `
-                        <form onsubmit="addTask(event)" class="pt-4 border-t border-slate-100 flex flex-col sm:flex-row gap-2.5">
-                            <div class="flex gap-2 flex-1">
-                                <input id="new-task-icon" type="text" list="emoji-presets" value="⭐"
-                                       class="w-14 text-center text-2xl bg-slate-50 border border-slate-300 rounded-2xl py-2.5 focus:outline-none focus:ring-2 focus:ring-sky-400"
-                                       title="Vælg ikon">
-                                <input id="new-task-title" type="text" placeholder="Ny opgave til ${escapeHtml(selectedChild.name)}..." required
-                                       class="flex-1 bg-slate-50 border border-slate-300 rounded-2xl px-4 py-3 font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-sky-400">
-                            </div>
-                            <div class="flex gap-2">
-                                <div class="flex items-center gap-1 bg-slate-50 border border-slate-300 rounded-2xl px-3 py-2.5">
-                                    <input id="new-task-amount" type="number" step="0.5" min="0" value="3"
-                                           class="w-16 text-right font-bold text-slate-800 bg-transparent focus:outline-none">
-                                    <span class="text-xs font-bold text-slate-500">kr.</span>
-                                </div>
-                                <button type="submit" class="flex-1 sm:flex-none py-3 px-6 rounded-2xl font-bold text-white bg-sky-500 hover:bg-sky-600 active:scale-95 shadow-md shadow-sky-500/25 transition whitespace-nowrap">
-                                    + Tilføj opgave
-                                </button>
-                            </div>
-                        </form>
-                    ` : ''}
-                </section>
             `;
         }
 
@@ -2034,6 +2008,8 @@
             switchWeek,
             switchDay,
             toggleTask,
+            addExtraTask,
+            deleteExtraTask,
             addChild,
             updateChild,
             requestDeleteChild,
@@ -2041,10 +2017,6 @@
             updateCentralTask,
             toggleCentralTaskForChild,
             deleteCentralTask,
-            selectSettingsChild,
-            addTask,
-            updateTask,
-            deleteTask,
             requestResetMonth,
             closeModal,
             closePinModal,
